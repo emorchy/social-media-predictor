@@ -1,0 +1,154 @@
+@startuml
+title Model shape view (BERTPipeline supervised + TransformerMLPRegressor)
+
+skinparam monochrome true
+skinparam shadowing false
+skinparam defaultTextAlignment left
+
+package "BERTRegressionModel (supervised stage in BERTPipeline)" {
+  rectangle "Batch input" as IN {
+    component "input_ids\nshape: (B, L)\ndtype: int64" as IDS
+    component "attention_mask\nshape: (B, L)\ndtype: int64/bool" as MASK
+    component "aux_features\nshape: (B, A)\ndtype: float32" as AUX
+  }
+
+  rectangle "BERT backbone" as BERT {
+    component "BertModel" as BM
+    component "last_hidden_state\nshape: (B, L, H)\nH=hidden_size (usually 768)" as LHS
+  }
+
+  rectangle "Masked mean pooling" as POOL {
+    component "mask_expanded\n(B, L, 1)" as ME
+    component "sum_embeddings\n(B, H)" as SE
+    component "sum_mask\n(B, 1)" as SM
+    component "pooled = sum_embeddings / sum_mask\nshape: (B, H)" as POOLED
+  }
+
+  rectangle "Aux tower (if A>0)" as AXT {
+    component "Linear(A -> aux_hidden)\nshape: (B, aux_hidden)" as AX1
+    component "ReLU" as AXR1
+    component "Linear(aux_hidden -> aux_out)\nshape: (B, aux_out)" as AX2
+    component "ReLU" as AXR2
+  }
+
+  rectangle "Fusion" as FUSE {
+    component "concat([pooled, aux_rep])\nshape: (B, H + aux_out)" as CAT
+  }
+
+  rectangle "Regression head" as HEAD {
+    component "Dropout" as D0
+    component "Linear(H+aux_out -> head_hidden)\n(B, head_hidden)" as H1
+    component "GELU" as G1
+    component "Dropout" as D1
+    component "Linear(head_hidden -> head_hidden2)\n(B, head_hidden2)" as H2
+    component "GELU" as G2
+    component "Dropout" as D2
+    component "Linear(head_hidden2 -> head_hidden3)\n(B, head_hidden3)" as H3
+    component "GELU" as G3
+    component "Dropout" as D3
+    component "Linear(head_hidden3 -> 1)\noutput y_hat: (B, 1)" as OUT
+  }
+
+  IDS --> BM
+  MASK --> BM
+  BM --> LHS
+  LHS --> SE
+  MASK --> ME
+  ME --> SE
+  ME --> SM
+  SE --> POOLED
+  SM --> POOLED
+
+  AUX --> AX1
+  AX1 --> AXR1
+  AXR1 --> AX2
+  AX2 --> AXR2
+
+  POOLED --> CAT
+  AXR2 --> CAT
+
+  CAT --> D0
+  D0 --> H1
+  H1 --> G1
+  G1 --> D1
+  D1 --> H2
+  H2 --> G2
+  G2 --> D2
+  D2 --> H3
+  H3 --> G3
+  G3 --> D3
+  D3 --> OUT
+
+  note right of BM
+  B = batch size
+  L = max_length (config.max_length, often 128)
+  H = BERT hidden size (usually 768)
+  A = number of aux features (config.n_aux)
+  end note
+}
+
+package "TransformerMLPRegressor (384-d embedding -> small TransformerEncoder)" {
+  rectangle "Batch input x" as X {
+    component "x\nshape: (B, 384 + A)\nfloat32" as X0
+    component "text embedding\nemb = x[:, :384]\n(B, 384)" as EMB
+    component "aux\naux = x[:, 384:]\n(B, A)" as AUX2
+  }
+
+  rectangle "Reshape embedding to tokens" as TOK {
+    component "params:\nseq_len=S, d_model=D\nconstraint: S*D=384\n(default S=12, D=32)" as PARAM
+    component "tokens = emb.view(B, S, D)\nshape: (B, S, D)" as TKN
+  }
+
+  rectangle "Transformer encoder" as TE {
+    component "TransformerEncoder\n(t_layers layers)\ninput: (B,S,D)\noutput: (B,S,D)" as ENC
+    component "trans_out\nshape: (B, S, D)" as TO
+    component "refined = reshape(trans_out)\nshape: (B, 384)" as REF
+  }
+
+  rectangle "Aux tower (if A>0)" as AXT2 {
+    component "Linear(A -> aux_hidden)\n(B, aux_hidden)" as AX21
+    component "ReLU" as AXR21
+    component "Dropout(aux_dropout)" as AXD2
+    component "Linear(aux_hidden -> aux_out)\n(B, aux_out)" as AX22
+    component "ReLU" as AXR22
+  }
+
+  rectangle "Fuse + MLP head" as HEAD2 {
+    component "concat([refined, aux_rep])\n(B, 384 + aux_out)" as CAT2
+    component "Linear -> ReLU -> Dropout\n(B, hidden1)" as HH1
+    component "Linear -> ReLU -> Dropout\n(B, hidden2)" as HH2
+    component "Linear -> ReLU -> Dropout\n(B, hidden3)" as HH3
+    component "Linear -> output\n(B, 1)" as OUT2
+  }
+
+  X0 --> EMB
+  X0 --> AUX2
+
+  EMB --> TKN
+  TKN --> ENC
+  ENC --> TO
+  TO --> REF
+
+  AUX2 --> AX21
+  AX21 --> AXR21
+  AXR21 --> AXD2
+  AXD2 --> AX22
+  AX22 --> AXR22
+
+  REF --> CAT2
+  AXR22 --> CAT2
+
+  CAT2 --> HH1
+  HH1 --> HH2
+  HH2 --> HH3
+  HH3 --> OUT2
+
+  note right of ENC
+  Small torch.nn.TransformerEncoder:
+  - batch_first=True
+  - token sequence length = S (default 12)
+  - model dim = D (default 32)
+  end note
+}
+
+@enduml

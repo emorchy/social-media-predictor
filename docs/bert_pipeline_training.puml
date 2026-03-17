@@ -1,0 +1,50 @@
+@startuml
+title BERTPipeline training (DAPT -> TAPT -> Supervised)
+
+skinparam monochrome true
+skinparam shadowing false
+
+start
+:Init BERTPipeline\n- set config\n- select device\n- load tokenizer;
+
+:Load corpus\nposts + comments;
+
+if (Stage 1 DAPT epochs == 0?) then (yes)
+  :Skip DAPT\n(save epoch-0 checkpoint marker if needed);
+else (no)
+  :Build MLM DataLoader\nMLMTextDataset + DataCollatorForLM;
+  :Train MLM (DAPT)\nAdamW + scheduler;
+  :Save per-epoch checkpoints\ncheckpoints/dapt_e{epoch}/checkpoint.pt;
+endif
+
+if (Stage 2 TAPT epochs == 0?) then (yes)
+  :Skip TAPT\n(save epoch-0 checkpoint marker if needed);
+else (no)
+  :Build MLM DataLoader (posts only);
+  :Train MLM (TAPT)\nAdamW + scheduler;
+  :Save per-epoch checkpoints\nnested under dapt final epoch dir;
+endif
+
+:Build supervised regression model\nBERTRegressionModel(backbone = mlm_model.bert);
+
+if (Stage 3A frozen complete?) then (yes)
+  :Load best frozen state from checkpoint;
+else (no)
+  :Phase 3A (Frozen)\nfreeze BERT; train head (+ aux_tower if n_aux>0);
+  :Validate each epoch\nmetric = RMSE (lower is better);
+  :Early stopping + finalize target epoch dir;
+  :Save per-epoch checkpoints\n.../frozen_e{epoch}/checkpoint.pt;
+endif
+
+if (Stage 3B unfrozen complete?) then (yes)
+  :Load best unfrozen state from checkpoint;
+else (no)
+  :Phase 3B (Unfrozen)\nunfreeze strategy = all | top_k;
+  :Optimizer w/ differential LR\n(head 10x backbone);
+  :Validate each epoch\nmetric = RMSE;
+  :Early stopping + finalize target epoch dir;
+  :Save per-epoch checkpoints\n.../unfrozen_e{epoch}_{strat}/checkpoint.pt;
+endif
+
+stop
+@enduml
